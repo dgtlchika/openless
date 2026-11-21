@@ -583,8 +583,18 @@ impl RecognitionShared {
                     result.text.chars().count()
                 );
             }
-            self.acc
-                .fold(&result.text, result.utterance_ended, result.is_final);
+            let dropped_duplicate = self.acc.fold_at(
+                &result.text,
+                result.utterance_ended,
+                result.is_final,
+                Some(at),
+            );
+            if dropped_duplicate {
+                log::info!(
+                    "[apple-speech] dropped duplicate segment delivered twice ({} chars)",
+                    result.text.chars().count()
+                );
+            }
             self.lifecycle.record_callback(at, result.is_final);
         }
         if self.error.is_none() {
@@ -709,6 +719,14 @@ fn extract_callback(
     (Some(recognized), callback_error)
 }
 
+/// Window in which an identical re-commit of the immediately preceding
+/// segment counts as the framework delivering the same recognition result
+/// twice, not as the user repeating themselves. A genuine repetition needs
+/// the pause that ends the previous utterance plus speaking the phrase
+/// again, which takes far longer than this window; a duplicated delivery
+/// arrives back-to-back with the original callback.
+const DUPLICATE_DELIVERY_WINDOW: Duration = Duration::from_millis(500);
+
 /// Accumulates recognized text across utterances (fixes loss of pre-pause
 /// text; issue: Apple Speech truncation at pauses).
 ///
@@ -726,7 +744,6 @@ fn extract_callback(
 /// throughout and the final is the full text, so `segments` receives a single
 /// final full-text entry (or one merged via prefix replacement) — the same
 /// behavior as before.
-#[derive(Default)]
 struct SegmentAccumulator {
     /// Texts of finished utterances, in order.
     segments: Vec<String>,
@@ -741,6 +758,33 @@ struct SegmentAccumulator {
     /// explicit boundary may create this candidate. Identical-text isFinal-only
     /// sequences must still count as distinct utterances.
     cumulative_replay_candidate: Option<String>,
+    /// Callback time of the most recent segment commit, when known. Commits
+    /// fed without a timestamp (`fold`) leave this untouched, and unknown
+    /// timing never triggers duplicate dropping.
+    last_commit_at: Option<Instant>,
+    /// Fork-local fix for Apple Speech delivering one utterance's result
+    /// twice (the final text ends up as two identical halves): drop a
+    /// segment that re-commits the previous segment's text within
+    /// `DUPLICATE_DELIVERY_WINDOW`. On by default; set the environment
+    /// variable `OPENLESS_APPLE_SPEECH_DEDUPE_DUPLICATES=0` to disable.
+    dedupe_immediate_duplicates: bool,
+}
+
+impl Default for SegmentAccumulator {
+    fn default() -> Self {
+        Self {
+            segments: Vec::new(),
+            current: String::new(),
+            current_generation_active: false,
+            cumulative_replay_candidate: None,
+            last_commit_at: None,
+            dedupe_immediate_duplicates: std::env::var_os(
+                "OPENLESS_APPLE_SPEECH_DEDUPE_DUPLICATES",
+            )
+            .map(|value| value != "0")
+            .unwrap_or(true),
+        }
+    }
 }
 
 impl SegmentAccumulator {
@@ -748,17 +792,34 @@ impl SegmentAccumulator {
     /// is treated as the utterance's complete text and committed; a plain
     /// partial only updates `current` unless a silent reset is detected.
     fn fold(&mut self, text: &str, utterance_ended: bool, is_final: bool) {
+        self.fold_at(text, utterance_ended, is_final, None);
+    }
+
+    /// `fold` with the callback's delivery time, when known. Returns true
+    /// when the callback's segment was dropped as an immediate duplicate
+    /// delivery of the previous segment.
+    fn fold_at(
+        &mut self,
+        text: &str,
+        utterance_ended: bool,
+        is_final: bool,
+        at: Option<Instant>,
+    ) -> bool {
+        let mut dropped_duplicate = false;
         if utterance_ended {
             // metadata is Apple's explicit utterance evidence; adjacent texts
             // that are equal or prefixes of each other must still be committed
             // separately, so normal repetition/self-correction is not swallowed
-            // as a cumulative replay.
+            // as a cumulative replay. The one exception is an identical
+            // segment re-delivered within `DUPLICATE_DELIVERY_WINDOW` (see
+            // `commit_segment`): that is the same result arriving twice, not
+            // a second utterance.
             let segment = if text.trim().is_empty() {
                 std::mem::take(&mut self.current)
             } else {
                 text.to_string()
             };
-            self.push_segment(&segment);
+            dropped_duplicate = self.commit_segment(&segment, at);
             self.current.clear();
             self.current_generation_active = false;
             self.cumulative_replay_candidate = Some(normalized(&self.joined()));
@@ -776,8 +837,10 @@ impl SegmentAccumulator {
             let is_cumulative_replay = !self.current_generation_active
                 && self.cumulative_replay_candidate.as_deref() == Some(normalized_segment.as_str());
             if !is_cumulative_replay {
-                self.push_segment(&segment);
-                self.cumulative_replay_candidate = None;
+                dropped_duplicate = self.commit_segment(&segment, at);
+                if !dropped_duplicate {
+                    self.cumulative_replay_candidate = None;
+                }
             }
             self.current.clear();
             self.current_generation_active = false;
@@ -787,7 +850,11 @@ impl SegmentAccumulator {
             // utterance. Commit the longest partial seen for the previous
             // utterance, then accumulate from the new text.
             let previous = std::mem::take(&mut self.current);
+            let segments_before = self.segments.len();
             self.push_segment(&previous);
+            if self.segments.len() > segments_before {
+                self.last_commit_at = at;
+            }
             self.current = text.to_string();
             self.current_generation_active = true;
             self.cumulative_replay_candidate = None;
@@ -795,6 +862,43 @@ impl SegmentAccumulator {
             self.current = text.to_string();
             self.current_generation_active = true;
             self.cumulative_replay_candidate = None;
+        }
+        dropped_duplicate
+    }
+
+    /// Commits a finished segment unless it is an immediate duplicate
+    /// delivery of the previous segment. Returns true when dropped.
+    fn commit_segment(&mut self, segment: &str, at: Option<Instant>) -> bool {
+        if self.is_immediate_duplicate(segment, at) {
+            return true;
+        }
+        let segments_before = self.segments.len();
+        self.push_segment(segment);
+        if self.segments.len() > segments_before {
+            self.last_commit_at = at;
+        }
+        false
+    }
+
+    /// True when `segment` repeats the previous segment's text (ignoring
+    /// whitespace, like the cumulative-replay check) and both commits carry
+    /// timestamps within `DUPLICATE_DELIVERY_WINDOW` of each other. Prefix
+    /// relationships never count: a longer or shorter follow-up segment is
+    /// treated as self-correction or a new utterance, matching the boundary
+    /// handling above.
+    fn is_immediate_duplicate(&self, segment: &str, at: Option<Instant>) -> bool {
+        if !self.dedupe_immediate_duplicates || segment.trim().is_empty() {
+            return false;
+        }
+        let (Some(at), Some(last_commit_at)) = (at, self.last_commit_at) else {
+            return false;
+        };
+        if at.saturating_duration_since(last_commit_at) > DUPLICATE_DELIVERY_WINDOW {
+            return false;
+        }
+        match self.segments.last() {
+            Some(last) => normalized(last) == normalized(segment),
+            None => false,
         }
     }
 
@@ -1438,6 +1542,95 @@ mod tests {
         let mut acc = SegmentAccumulator::default();
         acc.fold("hello", true, false);
         acc.fold("hello", true, false);
+        assert_eq!(acc.salvage(), "hello hello");
+    }
+
+    // ---- Duplicate delivery: one utterance's result delivered twice ----
+
+    #[test]
+    fn immediate_duplicate_boundary_segment_is_dropped() {
+        // User bug reproduction: Apple Speech delivered one utterance as two
+        // identical segments back-to-back, so the inserted text was the
+        // utterance repeated verbatim (history showed 5+5, 6+6, 22+22 char
+        // halves). With callback timestamps, the second delivery is dropped.
+        let t0 = Instant::now();
+        let mut acc = SegmentAccumulator::default();
+        acc.fold_at("なんか二度繰り返される", true, false, Some(t0));
+        acc.fold_at(
+            "なんか二度繰り返される",
+            true,
+            false,
+            Some(t0 + Duration::from_millis(120)),
+        );
+        assert_eq!(acc.salvage(), "なんか二度繰り返される");
+    }
+
+    #[test]
+    fn repeated_segment_after_the_window_is_kept() {
+        // The same phrase spoken again as a new utterance arrives well after
+        // the duplicate window and must be preserved as repetition.
+        let t0 = Instant::now();
+        let mut acc = SegmentAccumulator::default();
+        acc.fold_at("hello", true, false, Some(t0));
+        acc.fold_at("hello", true, false, Some(t0 + Duration::from_secs(2)));
+        assert_eq!(acc.salvage(), "hello hello");
+    }
+
+    #[test]
+    fn different_segment_within_the_window_is_kept() {
+        let t0 = Instant::now();
+        let mut acc = SegmentAccumulator::default();
+        acc.fold_at("今日は", true, false, Some(t0));
+        acc.fold_at(
+            "晴れです。",
+            true,
+            false,
+            Some(t0 + Duration::from_millis(100)),
+        );
+        assert_eq!(acc.salvage(), "今日は晴れです。");
+    }
+
+    #[test]
+    fn prefix_segment_within_the_window_is_kept() {
+        // Prefix-style self-correction is not an exact repeat and must not
+        // be swallowed even when it lands inside the window.
+        let t0 = Instant::now();
+        let mut acc = SegmentAccumulator::default();
+        acc.fold_at("好的", true, false, Some(t0));
+        acc.fold_at(
+            "好的我们继续",
+            true,
+            false,
+            Some(t0 + Duration::from_millis(100)),
+        );
+        assert_eq!(acc.salvage(), "好的好的我们继续");
+    }
+
+    #[test]
+    fn duplicate_final_of_the_last_segment_is_dropped() {
+        // After per-utterance commits, a final that re-delivers only the
+        // last utterance (not the cumulative text) is not caught by the
+        // cumulative-replay check; the duplicate window covers it.
+        let t0 = Instant::now();
+        let mut acc = SegmentAccumulator::default();
+        acc.fold_at("前半分", true, false, Some(t0));
+        acc.fold_at("後半分", true, false, Some(t0 + Duration::from_secs(1)));
+        acc.fold_at(
+            "後半分",
+            false,
+            true,
+            Some(t0 + Duration::from_secs(1) + Duration::from_millis(80)),
+        );
+        assert_eq!(acc.salvage(), "前半分後半分");
+    }
+
+    #[test]
+    fn duplicate_dropping_can_be_disabled() {
+        let t0 = Instant::now();
+        let mut acc = SegmentAccumulator::default();
+        acc.dedupe_immediate_duplicates = false;
+        acc.fold_at("hello", true, false, Some(t0));
+        acc.fold_at("hello", true, false, Some(t0 + Duration::from_millis(50)));
         assert_eq!(acc.salvage(), "hello hello");
     }
 
